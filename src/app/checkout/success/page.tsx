@@ -1,35 +1,24 @@
-import { stripe } from "@/lib/stripe";
+import Link from "next/link";
 
-export default async function SuccessPage({
+export default function SuccessPage({
   searchParams,
 }: {
-  searchParams: Promise<{ session_id?: string }>;
+  searchParams: { session_id?: string };
 }) {
-  const { session_id } = await searchParams;
-  let amount = 0;
-  let currency = "eur";
-
-  if (session_id) {
-    const session = await stripe.checkout.sessions.retrieve(session_id);
-    amount = (session.amount_total ?? 0) / 100;
-    currency = (session.currency ?? "eur").toUpperCase();
-  }
+  const sessionId = searchParams?.session_id;
 
   return (
-    <main className="container mx-auto px-4 py-16 text-center">
-      <h1 className="text-3xl font-bold">¡Gracias por tu compra!</h1>
-      <p className="mt-2 opacity-80">Hemos recibido tu pedido correctamente.</p>
-      {amount > 0 && (
-        <p className="mt-4 text-lg font-medium">
-          Importe: {amount.toFixed(2)} {currency}
-        </p>
-      )}
-      <a
+    <main className="container mx-auto px-4 py-10">
+      <h1 className="text-2xl font-semibold mb-4">¡Gracias por tu compra!</h1>
+      {sessionId ? (
+        <p className="opacity-80 mb-6">ID de sesión: {sessionId}</p>
+      ) : null}
+      <Link
         href="/tienda"
-        className="inline-block mt-8 rounded-lg bg-black text-white px-4 py-2"
+        className="inline-block rounded-lg border px-4 py-2 hover:bg-black/5"
       >
         Volver a la tienda
-      </a>
+      </Link>
     </main>
   );
 }

@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { stripe } from "@/lib/stripe";
 import { prisma } from "@/lib/db";
-// import type Stripe from "stripe"; // <- solo si quieres tipar el fallback estrictamente
+import { stripe } from "@/lib/stripe";
+import type Stripe from "stripe";
 
 export async function POST(req: NextRequest) {
   const sig = req.headers.get("stripe-signature");
@@ -16,35 +16,37 @@ export async function POST(req: NextRequest) {
 
   const buf = await req.arrayBuffer();
 
-  let event;
+  let event: Stripe.Event;
   try {
     event = stripe.webhooks.constructEvent(
       Buffer.from(buf),
       sig,
       webhookSecret
     );
-  } catch (err: any) {
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : "Unknown error";
     return NextResponse.json(
-      { error: `Webhook Error: ${err.message}` },
+      { error: `Webhook Error: ${msg}` },
       { status: 400 }
     );
   }
 
   if (event.type === "checkout.session.completed") {
-    const session = event.data.object as any;
-    const sessionId: string = session.id;
+    const session = event.data.object as Stripe.Checkout.Session;
+
+    const sessionId = session.id;
     const amount = (session.amount_total ?? 0) / 100;
     const currency = (session.currency ?? "eur").toUpperCase();
-    const cartId: string | undefined = session.metadata?.cartId;
+    const cartId =
+      (session.metadata?.cartId as string | undefined) ?? undefined;
 
-    // 1) Upsert del pedido (idempotente por sessionId)
+    // Upsert de la order (idempotente por sessionId)
     const order = await prisma.order.upsert({
       where: { sessionId },
       update: { status: "paid", amount, currency, cartId },
       create: { sessionId, status: "paid", amount, currency, cartId },
     });
 
-    // 2) Si ya ajustamos stock antes, salimos
     if (order.stockAdjusted) {
       return NextResponse.json(
         { received: true, alreadyAdjusted: true },
@@ -52,10 +54,10 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 3) Ajuste de stock (transaccional)
+    // Ajuste de stock transaccional
     await prisma.$transaction(async (tx) => {
       if (cartId) {
-        // === Ruta preferida: restamos en base a nuestro carrito ===
+        // Ruta preferida: restar stock desde nuestra BD (cart)
         const cart = await tx.cart.findUnique({
           where: { id: cartId },
           include: {
@@ -67,7 +69,7 @@ export async function POST(req: NextRequest) {
 
         if (cart?.items?.length) {
           for (const it of cart.items) {
-            if (!it.variantId) continue; // si tuvieras productos sin variante, puedes manejar aquí
+            if (!it.variantId) continue;
             const current = await tx.variant.findUnique({
               where: { id: it.variantId },
               select: { stock: true },
@@ -81,28 +83,26 @@ export async function POST(req: NextRequest) {
           }
         }
       } else {
-        // === Fallback: leer de Stripe los line_items y sacar variantId de product.metadata ===
+        // Fallback: leer line items de Stripe y usar metadata.variantId
         const lineItems = await stripe.checkout.sessions.listLineItems(
           sessionId,
           {
             limit: 100,
-            expand: ["data.price.product"], // <— necesario para acceder a metadata del producto
+            expand: ["data.price.product"],
           }
         );
 
         for (const li of lineItems.data) {
-          const meta =
-            li?.price?.product &&
-            typeof li.price.product !== "string" &&
-            (li.price.product as any).object === "product"
-              ? (
-                  li.price.product as {
-                    metadata?: Record<string, string | undefined>;
-                  }
-                ).metadata
-              : undefined;
+          const price = li.price as Stripe.Price | null | undefined;
+          let variantId: string | undefined;
 
-          const variantId = meta?.variantId;
+          if (price?.product && typeof price.product !== "string") {
+            const productObj = price.product as Stripe.Product;
+            variantId =
+              (productObj.metadata?.variantId as string | undefined) ??
+              undefined;
+          }
+
           const quantity = li.quantity ?? 0;
 
           if (!variantId || quantity <= 0) continue;
@@ -121,7 +121,6 @@ export async function POST(req: NextRequest) {
         }
       }
 
-      // Marca que ya ajustamos stock (idempotencia)
       await tx.order.update({
         where: { sessionId },
         data: { stockAdjusted: true },
